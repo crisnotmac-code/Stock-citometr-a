@@ -7,6 +7,13 @@ import uuid
 
 st.set_page_config(page_title="Stock Citometría de Flujo", layout="wide")
 
+ESQUEMA = {
+    "productos": ["codigo_barras", "nombre", "tipo", "det_por_unidad", "stock_objetivo_det"],
+    "inventario": ["id_vial", "codigo_barras", "lote", "caducidad", "det_restantes", "estado"],
+    "movimientos": ["fecha", "codigo_barras", "det_variacion", "motivo"],
+    "paneles": ["nombre_panel", "codigo_barras", "det_requeridas"]
+}
+
 # --- CONEXIÓN A GOOGLE SHEETS ---
 @st.cache_resource
 def conectar_sheets():
@@ -21,13 +28,29 @@ def conectar_sheets():
 
 sheet = conectar_sheets()
 
+def obtener_hoja_segura(nombre_hoja):
+    try:
+        ws = sheet.worksheet(nombre_hoja)
+    except gspread.WorksheetNotFound:
+        ws = sheet.add_worksheet(title=nombre_hoja, rows=1000, cols=10)
+    
+    cabeceras_esperadas = ESQUEMA[nombre_hoja]
+    fila_1 = [c.strip().lower() for c in ws.row_values(1)]
+    if fila_1 != cabeceras_esperadas:
+        ws.update("A1", [cabeceras_esperadas])
+    return ws
+
 def leer_tabla(nombre_hoja):
-    ws = sheet.worksheet(nombre_hoja)
+    ws = obtener_hoja_segura(nombre_hoja)
     datos = ws.get_all_records()
-    return pd.DataFrame(datos)
+    if not datos:
+        return pd.DataFrame(columns=ESQUEMA[nombre_hoja])
+    df = pd.DataFrame(datos)
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    return df
 
 def agregar_fila(nombre_hoja, fila_lista):
-    ws = sheet.worksheet(nombre_hoja)
+    ws = obtener_hoja_segura(nombre_hoja)
     ws.append_row(fila_lista, value_input_option="USER_ENTERED")
 
 # --- FUNCIONES DE LÓGICA DE NEGOCIO ---
@@ -40,7 +63,7 @@ def registrar_entrada(codigo, lote, caducidad, cantidad_unidades):
     det_por_u = int(fila_prod["det_por_unidad"])
     det_totales = det_por_u * cantidad_unidades
     
-    ws_inv = sheet.worksheet("inventario")
+    ws_inv = obtener_hoja_segura("inventario")
     nuevas_filas = []
     for _ in range(cantidad_unidades):
         id_vial = str(uuid.uuid4())[:8]
@@ -52,14 +75,14 @@ def registrar_entrada(codigo, lote, caducidad, cantidad_unidades):
     return True, f"Añadidas {cantidad_unidades} unidades ({det_totales} det.)."
 
 def descontar_determinaciones(codigo, det_a_restar, motivo="Consumo"):
-    ws_inv = sheet.worksheet("inventario")
+    ws_inv = obtener_hoja_segura("inventario")
     registros = ws_inv.get_all_records()
     
-    # Filtrar viales disponibles del producto y ordenar: primero EN_USO, luego caducidad más próxima (FEFO)
     candidatos = []
-    for idx, r in enumerate(registros, start=2): # fila 1 son cabeceras
-        if str(r["codigo_barras"]) == str(codigo) and r["estado"] != "AGOTADO" and int(r["det_restantes"]) > 0:
-            candidatos.append((idx, r))
+    for idx, r in enumerate(registros, start=2):
+        r_norm = {str(k).strip().lower(): v for k, v in r.items()}
+        if str(r_norm.get("codigo_barras")) == str(codigo) and r_norm.get("estado") != "AGOTADO" and int(r_norm.get("det_restantes", 0)) > 0:
+            candidatos.append((idx, r_norm))
             
     candidatos.sort(key=lambda x: (0 if x[1]["estado"] == "EN_USO" else 1, str(x[1]["caducidad"])))
     
@@ -140,10 +163,11 @@ with tab_prev:
     
     if not df_prod.empty:
         df_prod["codigo_barras"] = df_prod["codigo_barras"].astype(str)
+        df_prod["stock_objetivo_det"] = pd.to_numeric(df_prod["stock_objetivo_det"], errors="coerce").fillna(1)
         
-        # Calcular stock actual
         if not df_inv.empty:
             df_inv["codigo_barras"] = df_inv["codigo_barras"].astype(str)
+            df_inv["det_restantes"] = pd.to_numeric(df_inv["det_restantes"], errors="coerce").fillna(0)
             activos = df_inv[df_inv["estado"] != "AGOTADO"]
             stock_sum = activos.groupby("codigo_barras")["det_restantes"].sum().reset_index()
         else:
@@ -153,10 +177,10 @@ with tab_prev:
         resumen["det_restantes"] = resumen["det_restantes"].fillna(0).astype(int)
         resumen["porcentaje_stock"] = (resumen["det_restantes"] * 100.0 / resumen["stock_objetivo_det"]).round(1)
         
-        # Calcular consumo histórico últimos 30 días
         hace_30 = datetime.now() - timedelta(days=30)
         if not df_mov.empty:
             df_mov["codigo_barras"] = df_mov["codigo_barras"].astype(str)
+            df_mov["det_variacion"] = pd.to_numeric(df_mov["det_variacion"], errors="coerce").fillna(0)
             df_mov["fecha_dt"] = pd.to_datetime(df_mov["fecha"], errors="coerce")
             salidas_30d = df_mov[(df_mov["det_variacion"] < 0) & (df_mov["fecha_dt"] >= hace_30)]
             consumo_sum = salidas_30d.groupby("codigo_barras")["det_variacion"].sum().abs().reset_index()
@@ -171,7 +195,6 @@ with tab_prev:
             lambda r: round(r["det_restantes"] / r["consumo_diario_est"], 1) if r["consumo_diario_est"] > 0 else 999.0, axis=1
         )
         
-        # Alerta < 30%
         alertas = resumen[resumen["porcentaje_stock"] < 30.0]
         if not alertas.empty:
             st.error(f"ALERTA DE REPOSICIÓN: {len(alertas)} reactivos están por debajo del 30% de stock.")
