@@ -5,6 +5,7 @@ from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
 import uuid
 import re
+import time
 
 st.set_page_config(page_title="Stock Citometría de Flujo", layout="wide")
 
@@ -37,36 +38,51 @@ def conectar_sheets():
 
 sheet = conectar_sheets()
 
-@st.cache_data(ttl=60, show_spinner=False)
-def leer_tabla(nombre_hoja):
+# --- LECTURA ÚNICA EN LOTE (1 SOLA PETICIÓN PARA LAS 4 TABLAS) ---
+@st.cache_data(ttl=120, show_spinner=False)
+def cargar_todas_las_tablas():
+    rangos = [f"{hoja}!A:Z" for hoja in ESQUEMA.keys()]
     try:
-        ws = sheet.worksheet(nombre_hoja)
-    except gspread.WorksheetNotFound:
-        ws = sheet.add_worksheet(title=nombre_hoja, rows=1000, cols=10)
-        ws.update("A1", [ESQUEMA[nombre_hoja]])
-        return pd.DataFrame(columns=ESQUEMA[nombre_hoja])
+        respuesta = sheet.values_batch_get(rangos)
+    except gspread.exceptions.APIError as e:
+        detalle = getattr(e.response, "text", str(e))
+        if "429" in detalle or "Quota" in detalle:
+            st.warning("Límite temporal de Google Sheets alcanzado (60 lecturas/min). Espera 30 segundos y pulsa Reintentar.")
+            if st.button("Reintentar ahora"):
+                st.cache_data.clear()
+                st.rerun()
+            st.stop()
+        else:
+            st.error(f"Error de API de Google Sheets: {detalle}")
+            st.stop()
 
-    valores = ws.get_all_values()
-    if not valores:
-        ws.update("A1", [ESQUEMA[nombre_hoja]])
-        return pd.DataFrame(columns=ESQUEMA[nombre_hoja])
-    if len(valores) == 1:
-        return pd.DataFrame(columns=ESQUEMA[nombre_hoja])
-
-    cabeceras = [str(c).strip().lower() for c in valores[0]]
-    return pd.DataFrame(valores[1:], columns=cabeceras)
+    tablas = {}
+    value_ranges = respuesta.get("valueRanges", [])
+    for idx, (nombre_hoja, cabeceras_def) in enumerate(ESQUEMA.items()):
+        valores = value_ranges[idx].get("values", []) if idx < len(value_ranges) else []
+        if len(valores) <= 1:
+            tablas[nombre_hoja] = pd.DataFrame(columns=cabeceras_def)
+        else:
+            cabeceras = [str(c).strip().lower() for c in valores[0]]
+            num_cols = len(cabeceras)
+            filas_norm = [
+                f[:num_cols] + [""] * max(0, num_cols - len(f))
+                for f in valores[1:]
+            ]
+            tablas[nombre_hoja] = pd.DataFrame(filas_norm, columns=cabeceras)
+    return tablas
 
 def limpiar_cache():
-    leer_tabla.clear()
+    cargar_todas_las_tablas.clear()
 
 def agregar_fila(nombre_hoja, fila_lista):
     ws = sheet.worksheet(nombre_hoja)
     ws.append_row(fila_lista, value_input_option="RAW")
     limpiar_cache()
 
-def registrar_entrada(codigo, lote, caducidad, cantidad_unidades):
+def registrar_entrada(codigo, lote, caducidad, cantidad_unidades, tablas):
     cod_norm = normalizar_codigo(codigo)
-    df_prod = leer_tabla("productos")
+    df_prod = tablas["productos"].copy()
     
     if df_prod.empty:
         return False, "El catálogo está vacío."
@@ -141,6 +157,9 @@ def descontar_determinaciones(codigo, det_a_restar, motivo="Consumo"):
     limpiar_cache()
     return True, "Descuento registrado."
 
+# --- CARGA ÚNICA DE DATOS ---
+tablas = cargar_todas_las_tablas()
+
 st.title("Gestión de Inventario - Citometría de Flujo")
 
 tab_op, tab_paneles, tab_prev, tab_cat = st.tabs([
@@ -172,7 +191,7 @@ with tab_op:
         unidades_in = st.number_input("Cajas / Viales recibidos", min_value=1, value=1)
         if st.button("Registrar Entrada") and scan_in:
             with st.spinner("Registrando entrada..."):
-                ok, msg = registrar_entrada(scan_in, lote_in, cad_in, unidades_in)
+                ok, msg = registrar_entrada(scan_in, lote_in, cad_in, unidades_in, tablas)
             if ok:
                 st.success(msg)
             else:
@@ -180,7 +199,7 @@ with tab_op:
 
 with tab_paneles:
     st.subheader("Descuento por Panel de Citometría")
-    df_paneles = leer_tabla("paneles")
+    df_paneles = tablas["paneles"]
     if not df_paneles.empty:
         lista_paneles = df_paneles["nombre_panel"].unique().tolist()
         panel_sel = st.selectbox("Selecciona Panel", lista_paneles)
@@ -205,9 +224,9 @@ with tab_prev:
         limpiar_cache()
         st.rerun()
         
-    df_prod = leer_tabla("productos")
-    df_inv = leer_tabla("inventario")
-    df_mov = leer_tabla("movimientos")
+    df_prod = tablas["productos"].copy()
+    df_inv = tablas["inventario"].copy()
+    df_mov = tablas["movimientos"].copy()
     
     if not df_prod.empty:
         df_prod["cod_norm"] = df_prod["codigo_barras"].apply(normalizar_codigo)
