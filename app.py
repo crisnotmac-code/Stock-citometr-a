@@ -4,6 +4,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
 import uuid
+import re
 
 st.set_page_config(page_title="Stock Citometría de Flujo", layout="wide")
 
@@ -13,6 +14,18 @@ ESQUEMA = {
     "movimientos": ["fecha", "codigo_barras", "det_variacion", "motivo"],
     "paneles": ["nombre_panel", "codigo_barras", "det_requeridas"]
 }
+
+def normalizar_codigo(cod):
+    """Limpia espacios, saltos de línea, prefijos de escáner y ceros iniciales si Sheets los quitó."""
+    if cod is None:
+        return ""
+    limpio = str(cod).strip()
+    # Eliminar caracteres de control invisibles que envían algunos lectores
+    limpio = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', limpio)
+    # Si es puramente numérico, quitar ceros a la izquierda para evitar discordancia con Sheets
+    if limpio.isdigit():
+        limpio = limpio.lstrip("0") or "0"
+    return limpio
 
 # --- CONEXIÓN A GOOGLE SHEETS ---
 @st.cache_resource
@@ -42,65 +55,90 @@ def obtener_hoja_segura(nombre_hoja):
 
 def leer_tabla(nombre_hoja):
     ws = obtener_hoja_segura(nombre_hoja)
-    datos = ws.get_all_records()
-    if not datos:
+    # get_all_values evita que gspread convierta códigos largos a notación científica
+    valores = ws.get_all_values()
+    if len(valores) <= 1:
         return pd.DataFrame(columns=ESQUEMA[nombre_hoja])
-    df = pd.DataFrame(datos)
-    df.columns = [str(c).strip().lower() for c in df.columns]
+    cabeceras = [str(c).strip().lower() for c in valores[0]]
+    df = pd.DataFrame(valores[1:], columns=cabeceras)
     return df
 
 def agregar_fila(nombre_hoja, fila_lista):
     ws = obtener_hoja_segura(nombre_hoja)
-    ws.append_row(fila_lista, value_input_option="USER_ENTERED")
+    # RAW guarda los códigos exactamente como texto sin reformatearlos a número/fecha
+    ws.append_row(fila_lista, value_input_option="RAW")
 
 # --- FUNCIONES DE LÓGICA DE NEGOCIO ---
 def registrar_entrada(codigo, lote, caducidad, cantidad_unidades):
+    cod_norm = normalizar_codigo(codigo)
     df_prod = leer_tabla("productos")
-    if df_prod.empty or str(codigo) not in df_prod["codigo_barras"].astype(str).values:
-        return False, "Producto no registrado en el catálogo."
     
-    fila_prod = df_prod[df_prod["codigo_barras"].astype(str) == str(codigo)].iloc[0]
-    det_por_u = int(fila_prod["det_por_unidad"])
+    if df_prod.empty:
+        return False, "El catálogo está vacío."
+        
+    df_prod["cod_norm"] = df_prod["codigo_barras"].apply(normalizar_codigo)
+    coincidencias = df_prod[df_prod["cod_norm"] == cod_norm]
+    
+    if coincidencias.empty:
+        codigos_existentes = ", ".join(df_prod["codigo_barras"].tolist())
+        return False, f"Código '{cod_norm}' no encontrado. Códigos en catálogo: [{codigos_existentes}]"
+    
+    fila_prod = coincidencias.iloc[0]
+    cod_guardado = str(fila_prod["codigo_barras"]).strip()
+    det_por_u = int(float(fila_prod["det_por_unidad"]))
     det_totales = det_por_u * cantidad_unidades
     
     ws_inv = obtener_hoja_segura("inventario")
     nuevas_filas = []
     for _ in range(cantidad_unidades):
         id_vial = str(uuid.uuid4())[:8]
-        nuevas_filas.append([id_vial, str(codigo), lote, str(caducidad), det_por_u, "DISPONIBLE"])
-    ws_inv.append_rows(nuevas_filas, value_input_option="USER_ENTERED")
+        nuevas_filas.append([id_vial, cod_guardado, str(lote), str(caducidad), det_por_u, "DISPONIBLE"])
+    ws_inv.append_rows(nuevas_filas, value_input_option="RAW")
     
     ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    agregar_fila("movimientos", [ahora, str(codigo), det_totales, f"Entrada Lote {lote}"])
-    return True, f"Añadidas {cantidad_unidades} unidades ({det_totales} det.)."
+    agregar_fila("movimientos", [ahora, cod_guardado, det_totales, f"Entrada Lote {lote}"])
+    return True, f"Añadidas {cantidad_unidades} unidades de '{fila_prod['nombre']}' ({det_totales} det.)."
 
 def descontar_determinaciones(codigo, det_a_restar, motivo="Consumo"):
+    cod_norm = normalizar_codigo(codigo)
     ws_inv = obtener_hoja_segura("inventario")
-    registros = ws_inv.get_all_records()
+    valores = ws_inv.get_all_values()
+    if len(valores) <= 1:
+        return False, "No hay inventario registrado."
+        
+    cabeceras = [str(c).strip().lower() for c in valores[0]]
+    idx_cod = cabeceras.index("codigo_barras")
+    idx_cad = cabeceras.index("caducidad")
+    idx_det = cabeceras.index("det_restantes")
+    idx_est = cabeceras.index("estado")
     
     candidatos = []
-    for idx, r in enumerate(registros, start=2):
-        r_norm = {str(k).strip().lower(): v for k, v in r.items()}
-        if str(r_norm.get("codigo_barras")) == str(codigo) and r_norm.get("estado") != "AGOTADO" and int(r_norm.get("det_restantes", 0)) > 0:
-            candidatos.append((idx, r_norm))
+    for fila_num, fila in enumerate(valores[1:], start=2):
+        if len(fila) <= idx_est:
+            continue
+        if normalizar_codigo(fila[idx_cod]) == cod_norm and fila[idx_est] != "AGOTADO" and int(float(fila[idx_det] or 0)) > 0:
+            candidatos.append((fila_num, fila))
             
-    candidatos.sort(key=lambda x: (0 if x[1]["estado"] == "EN_USO" else 1, str(x[1]["caducidad"])))
+    candidatos.sort(key=lambda x: (0 if x[1][idx_est] == "EN_USO" else 1, str(x[1][idx_cad])))
     
     restante = det_a_restar
+    cod_real = cod_norm
     for fila_num, vial in candidatos:
         if restante <= 0:
             break
-        disp = int(vial["det_restantes"])
+        cod_real = vial[idx_cod]
+        disp = int(float(vial[idx_det]))
         if disp <= restante:
             restante -= disp
-            ws_inv.update(f"E{fila_num}:F{fila_num}", [[0, "AGOTADO"]])
+            ws_inv.update(f"E{fila_num}:F{fila_num}", [[0, "AGOTADO"]], value_input_option="RAW")
         else:
             nuevo_saldo = disp - restante
-            ws_inv.update(f"E{fila_num}:F{fila_num}", [[nuevo_saldo, "EN_USO"]])
+            ws_inv.update(f"E{fila_num}:F{fila_num}", [[nuevo_saldo, "EN_USO"]], value_input_option="RAW")
             restante = 0
             
     ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    agregar_fila("movimientos", [ahora, str(codigo), -det_a_restar, motivo])
+    agregar_fila("movimientos", [ahora, cod_real, -det_a_restar, motivo])
+    return True, "Descuento registrado."
 
 # --- INTERFAZ DE USUARIO ---
 st.title("Gestión de Inventario - Laboratorio de Citometría")
@@ -117,8 +155,8 @@ with tab_op:
         det_manual = st.number_input("Determinaciones / Unidades a descontar", min_value=1, value=1)
         if st.button("Registrar Salida") and scan_out:
             with st.spinner("Actualizando inventario..."):
-                descontar_determinaciones(scan_out.strip(), det_manual, "Escaneo directo")
-            st.success(f"Descontadas {det_manual} det. del código {scan_out}")
+                ok, msg = descontar_determinaciones(scan_out, det_manual, "Escaneo directo")
+            st.success(f"Descontadas {det_manual} det. del código {scan_out}") if ok else st.error(msg)
             
     with col2:
         st.subheader("Entrada de Material")
@@ -128,7 +166,7 @@ with tab_op:
         unidades_in = st.number_input("Cajas / Viales recibidos", min_value=1, value=1)
         if st.button("Registrar Entrada") and scan_in:
             with st.spinner("Registrando entrada..."):
-                ok, msg = registrar_entrada(scan_in.strip(), lote_in, cad_in, unidades_in)
+                ok, msg = registrar_entrada(scan_in, lote_in, cad_in, unidades_in)
             st.success(msg) if ok else st.error(msg)
 
 with tab_paneles:
@@ -146,7 +184,7 @@ with tab_paneles:
         if st.button("Descontar Reactivos del Panel"):
             with st.spinner("Descontando viales del panel..."):
                 for _, row in componentes.iterrows():
-                    total_det = int(row["det_requeridas"]) * num_muestras
+                    total_det = int(float(row["det_requeridas"])) * num_muestras
                     descontar_determinaciones(str(row["codigo_barras"]), total_det, f"Panel {panel_sel} (x{num_muestras})")
             st.success(f"Stock actualizado para {num_muestras} muestras del panel {panel_sel}.")
     else:
@@ -162,30 +200,30 @@ with tab_prev:
     df_mov = leer_tabla("movimientos")
     
     if not df_prod.empty:
-        df_prod["codigo_barras"] = df_prod["codigo_barras"].astype(str)
+        df_prod["cod_norm"] = df_prod["codigo_barras"].apply(normalizar_codigo)
         df_prod["stock_objetivo_det"] = pd.to_numeric(df_prod["stock_objetivo_det"], errors="coerce").fillna(1)
         
         if not df_inv.empty:
-            df_inv["codigo_barras"] = df_inv["codigo_barras"].astype(str)
+            df_inv["cod_norm"] = df_inv["codigo_barras"].apply(normalizar_codigo)
             df_inv["det_restantes"] = pd.to_numeric(df_inv["det_restantes"], errors="coerce").fillna(0)
             activos = df_inv[df_inv["estado"] != "AGOTADO"]
-            stock_sum = activos.groupby("codigo_barras")["det_restantes"].sum().reset_index()
+            stock_sum = activos.groupby("cod_norm")["det_restantes"].sum().reset_index()
         else:
-            stock_sum = pd.DataFrame(columns=["codigo_barras", "det_restantes"])
+            stock_sum = pd.DataFrame(columns=["cod_norm", "det_restantes"])
             
-        resumen = pd.merge(df_prod, stock_sum, on="codigo_barras", how="left")
+        resumen = pd.merge(df_prod, stock_sum, on="cod_norm", how="left")
         resumen["det_restantes"] = resumen["det_restantes"].fillna(0).astype(int)
         resumen["porcentaje_stock"] = (resumen["det_restantes"] * 100.0 / resumen["stock_objetivo_det"]).round(1)
         
         hace_30 = datetime.now() - timedelta(days=30)
         if not df_mov.empty:
-            df_mov["codigo_barras"] = df_mov["codigo_barras"].astype(str)
+            df_mov["cod_norm"] = df_mov["codigo_barras"].apply(normalizar_codigo)
             df_mov["det_variacion"] = pd.to_numeric(df_mov["det_variacion"], errors="coerce").fillna(0)
             df_mov["fecha_dt"] = pd.to_datetime(df_mov["fecha"], errors="coerce")
             salidas_30d = df_mov[(df_mov["det_variacion"] < 0) & (df_mov["fecha_dt"] >= hace_30)]
-            consumo_sum = salidas_30d.groupby("codigo_barras")["det_variacion"].sum().abs().reset_index()
+            consumo_sum = salidas_30d.groupby("cod_norm")["det_variacion"].sum().abs().reset_index()
             consumo_sum.rename(columns={"det_variacion": "consumo_30d"}, inplace=True)
-            resumen = pd.merge(resumen, consumo_sum, on="codigo_barras", how="left")
+            resumen = pd.merge(resumen, consumo_sum, on="cod_norm", how="left")
             resumen["consumo_30d"] = resumen["consumo_30d"].fillna(0).astype(int)
         else:
             resumen["consumo_30d"] = 0
@@ -203,7 +241,8 @@ with tab_prev:
             st.success("Todos los reactivos superan el 30% de stock mínimo.")
             
         st.markdown("### Inventario Completo")
-        st.dataframe(resumen, hide_index=True)
+        cols_mostrar = [c for c in resumen.columns if c != "cod_norm"]
+        st.dataframe(resumen[cols_mostrar], hide_index=True)
 
 with tab_cat:
     c1, c2 = st.columns(2)
@@ -216,8 +255,8 @@ with tab_cat:
             det_u = st.number_input("Determinaciones por vial/unidad", min_value=1, value=100)
             obj = st.number_input("Stock objetivo (determinaciones)", min_value=1, value=200)
             if st.form_submit_button("Guardar Producto") and cod and nom:
-                agregar_fila("productos", [cod.strip(), nom, tipo, det_u, obj])
-                st.success(f"Producto '{nom}' añadido.")
+                agregar_fila("productos", [str(cod).strip(), nom, tipo, det_u, obj])
+                st.success(f"Producto '{nom}' añadido con código '{str(cod).strip()}'.")
                 
     with c2:
         st.subheader("2. Configurar Panel de Citometría")
@@ -226,5 +265,5 @@ with tab_cat:
             cod_p = st.text_input("Código de Barras del Anticuerpo")
             det_p = st.number_input("Determinaciones que consume por tubo", min_value=1, value=1)
             if st.form_submit_button("Añadir Anticuerpo al Panel") and nom_p and cod_p:
-                agregar_fila("paneles", [nom_p.strip(), cod_p.strip(), det_p])
+                agregar_fila("paneles", [nom_p.strip(), str(cod_p).strip(), det_p])
                 st.success(f"Añadido a '{nom_p}'.")
