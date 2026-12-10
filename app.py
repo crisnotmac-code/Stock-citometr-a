@@ -16,7 +16,6 @@ ESQUEMA = {
 }
 
 def normalizar_codigo(cod):
-    """Limpia espacios, caracteres ocultos del escáner y ceros iniciales si Sheets los quitó."""
     if cod is None:
         return ""
     limpio = str(cod).strip()
@@ -25,7 +24,6 @@ def normalizar_codigo(cod):
         limpio = limpio.lstrip("0") or "0"
     return limpio
 
-# --- CONEXIÓN A GOOGLE SHEETS ---
 @st.cache_resource
 def conectar_sheets():
     scopes = [
@@ -39,7 +37,6 @@ def conectar_sheets():
 
 sheet = conectar_sheets()
 
-# --- LECTURA CON CACHÉ (EVITA ERROR 429 DE CUOTA DE GOOGLE SHEETS) ---
 @st.cache_data(ttl=60, show_spinner=False)
 def leer_tabla(nombre_hoja):
     try:
@@ -67,7 +64,6 @@ def agregar_fila(nombre_hoja, fila_lista):
     ws.append_row(fila_lista, value_input_option="RAW")
     limpiar_cache()
 
-# --- FUNCIONES DE LÓGICA DE NEGOCIO ---
 def registrar_entrada(codigo, lote, caducidad, cantidad_unidades):
     cod_norm = normalizar_codigo(codigo)
     df_prod = leer_tabla("productos")
@@ -79,8 +75,8 @@ def registrar_entrada(codigo, lote, caducidad, cantidad_unidades):
     coincidencias = df_prod[df_prod["cod_norm"] == cod_norm]
     
     if coincidencias.empty:
-        codigos_existentes = ", ".join(df_prod["codigo_barras"].tolist())
-        return False, f"Código '{cod_norm}' no encontrado. Códigos en catálogo: [{codigos_existentes}]"
+        existentes = ", ".join(df_prod["codigo_barras"].tolist())
+        return False, f"Código '{cod_norm}' no encontrado. En catálogo: [{existentes}]"
     
     fila_prod = coincidencias.iloc[0]
     cod_guardado = str(fila_prod["codigo_barras"]).strip()
@@ -99,7 +95,7 @@ def registrar_entrada(codigo, lote, caducidad, cantidad_unidades):
     ws_mov.append_row([ahora, cod_guardado, det_totales, f"Entrada Lote {lote}"], value_input_option="RAW")
     
     limpiar_cache()
-    return True, f"Añadidas {cantidad_unidades} unidades de '{fila_prod['nombre']}' ({det_totales} det.)."
+    return True, f"Añadidas {cantidad_unidades} uds. de {fila_prod['nombre']} ({det_totales} det.)."
 
 def descontar_determinaciones(codigo, det_a_restar, motivo="Consumo"):
     cod_norm = normalizar_codigo(codigo)
@@ -145,11 +141,13 @@ def descontar_determinaciones(codigo, det_a_restar, motivo="Consumo"):
     limpiar_cache()
     return True, "Descuento registrado."
 
-# --- INTERFAZ DE USUARIO ---
-st.title("Gestión de Inventario - Laboratorio de Citometría")
+st.title("Gestión de Inventario - Citometría de Flujo")
 
 tab_op, tab_paneles, tab_prev, tab_cat = st.tabs([
-    "Escáner (Entradas / Salidas)", "Ejecutar Panel", "Alertas (<30%) y Previsión", "Catálogo y Paneles"
+    "Escáner (Entradas / Salidas)",
+    "Ejecutar Panel",
+    "Alertas (<30%) y Previsión",
+    "Catálogo y Paneles"
 ])
 
 with tab_op:
@@ -161,7 +159,10 @@ with tab_op:
         if st.button("Registrar Salida") and scan_out:
             with st.spinner("Actualizando inventario..."):
                 ok, msg = descontar_determinaciones(scan_out, det_manual, "Escaneo directo")
-            st.success(f"Descontadas {det_manual} det. del código {scan_out}") if ok else st.error(msg)
+            if ok:
+                st.success(f"Descontadas {det_manual} det. del código {scan_out}")
+            else:
+                st.error(msg)
             
     with col2:
         st.subheader("Entrada de Material")
@@ -172,7 +173,10 @@ with tab_op:
         if st.button("Registrar Entrada") and scan_in:
             with st.spinner("Registrando entrada..."):
                 ok, msg = registrar_entrada(scan_in, lote_in, cad_in, unidades_in)
-            st.success(msg) if ok else st.error(msg)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
 
 with tab_paneles:
     st.subheader("Descuento por Panel de Citometría")
@@ -193,4 +197,84 @@ with tab_paneles:
                     descontar_determinaciones(str(row["codigo_barras"]), total_det, f"Panel {panel_sel} (x{num_muestras})")
             st.success(f"Stock actualizado para {num_muestras} muestras del panel {panel_sel}.")
     else:
-   st.info("No hay paneles configurados. Añádelos en la pestaña Catálogo y Paneles.")
+        st.info("No hay paneles configurados. Añádelos en Catálogo y Paneles.")
+
+with tab_prev:
+    st.subheader("Estado de Stock y Previsión Histórica (30 días)")
+    if st.button("Actualizar Datos desde Google Sheets"):
+        limpiar_cache()
+        st.rerun()
+        
+    df_prod = leer_tabla("productos")
+    df_inv = leer_tabla("inventario")
+    df_mov = leer_tabla("movimientos")
+    
+    if not df_prod.empty:
+        df_prod["cod_norm"] = df_prod["codigo_barras"].apply(normalizar_codigo)
+        df_prod["stock_objetivo_det"] = pd.to_numeric(df_prod["stock_objetivo_det"], errors="coerce").fillna(1)
+        
+        if not df_inv.empty:
+            df_inv["cod_norm"] = df_inv["codigo_barras"].apply(normalizar_codigo)
+            df_inv["det_restantes"] = pd.to_numeric(df_inv["det_restantes"], errors="coerce").fillna(0)
+            activos = df_inv[df_inv["estado"] != "AGOTADO"]
+            stock_sum = activos.groupby("cod_norm")["det_restantes"].sum().reset_index()
+        else:
+            stock_sum = pd.DataFrame(columns=["cod_norm", "det_restantes"])
+            
+        resumen = pd.merge(df_prod, stock_sum, on="cod_norm", how="left")
+        resumen["det_restantes"] = resumen["det_restantes"].fillna(0).astype(int)
+        resumen["porcentaje_stock"] = (resumen["det_restantes"] * 100.0 / resumen["stock_objetivo_det"]).round(1)
+        
+        hace_30 = datetime.now() - timedelta(days=30)
+        if not df_mov.empty:
+            df_mov["cod_norm"] = df_mov["codigo_barras"].apply(normalizar_codigo)
+            df_mov["det_variacion"] = pd.to_numeric(df_mov["det_variacion"], errors="coerce").fillna(0)
+            df_mov["fecha_dt"] = pd.to_datetime(df_mov["fecha"], errors="coerce")
+            salidas_30d = df_mov[(df_mov["det_variacion"] < 0) & (df_mov["fecha_dt"] >= hace_30)]
+            consumo_sum = salidas_30d.groupby("cod_norm")["det_variacion"].sum().abs().reset_index()
+            consumo_sum.rename(columns={"det_variacion": "consumo_30d"}, inplace=True)
+            resumen = pd.merge(resumen, consumo_sum, on="cod_norm", how="left")
+            resumen["consumo_30d"] = resumen["consumo_30d"].fillna(0).astype(int)
+        else:
+            resumen["consumo_30d"] = 0
+            
+        resumen["consumo_diario_est"] = (resumen["consumo_30d"] / 22.0).round(2)
+        resumen["dias_autonomia"] = resumen.apply(
+            lambda r: round(r["det_restantes"] / r["consumo_diario_est"], 1) if r["consumo_diario_est"] > 0 else 999.0, axis=1
+        )
+        
+        alertas = resumen[resumen["porcentaje_stock"] < 30.0]
+        if not alertas.empty:
+            st.error(f"ALERTA DE REPOSICIÓN: {len(alertas)} reactivos bajo el 30% de stock.")
+            cols_alerta = ["nombre", "tipo", "det_restantes", "stock_objetivo_det", "porcentaje_stock", "dias_autonomia"]
+            st.dataframe(alertas[cols_alerta], hide_index=True)
+        else:
+            st.success("Todos los reactivos superan el 30% de stock mínimo.")
+            
+        st.markdown("### Inventario Completo")
+        cols_mostrar = [c for c in resumen.columns if c != "cod_norm"]
+        st.dataframe(resumen[cols_mostrar], hide_index=True)
+
+with tab_cat:
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("1. Registrar Nuevo Producto")
+        with st.form("form_prod"):
+            cod = st.text_input("Código de Barras")
+            nom = st.text_input("Nombre (ej. CD45 FITC, Tubo Seco 5mL)")
+            tipo = st.selectbox("Tipo", ["ANTICUERPO", "TUBO_SECO", "REACTIVO"])
+            det_u = st.number_input("Determinaciones por vial/unidad", min_value=1, value=100)
+            obj = st.number_input("Stock objetivo (determinaciones)", min_value=1, value=200)
+            if st.form_submit_button("Guardar Producto") and cod and nom:
+                agregar_fila("productos", [str(cod).strip(), nom, tipo, det_u, obj])
+                st.success(f"Producto '{nom}' añadido.")
+                
+    with c2:
+        st.subheader("2. Configurar Panel de Citometría")
+        with st.form("form_panel"):
+            nom_p = st.text_input("Nombre del Panel (ej. Leucemia Aguda B)")
+            cod_p = st.text_input("Código de Barras del Anticuerpo")
+            det_p = st.number_input("Determinaciones que consume por tubo", min_value=1, value=1)
+            if st.form_submit_button("Añadir Anticuerpo al Panel") and nom_p and cod_p:
+                agregar_fila("paneles", [nom_p.strip(), str(cod_p).strip(), det_p])
+                st.success(f"Añadido a '{nom_p}'.")
