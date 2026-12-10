@@ -193,4 +193,4 @@ with tab_paneles:
                     descontar_determinaciones(str(row["codigo_barras"]), total_det, f"Panel {panel_sel} (x{num_muestras})")
             st.success(f"Stock actualizado para {num_muestras} muestras del panel {panel_sel}.")
     else:
-        st.info("No hay paneles configurados. Añádelos en la pestaña 'Catálogo y
+   st.info("No hay paneles configurados. Añádelos en la pestaña Catálogo y Paneles.")
