@@ -2,18 +2,38 @@ import streamlit as st
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 import uuid
 import re
-import time
+
+try:
+    from PIL import Image
+    from pyzbar.pyzbar import decode as decode_barcode
+    CAMARA_DISPONIBLE = True
+except Exception:
+    CAMARA_DISPONIBLE = False
 
 st.set_page_config(page_title="Stock Citometría de Flujo", layout="wide")
 
+FACTOR_MERMA_ANTICUERPOS = 1.15
+
 ESQUEMA = {
-    "productos": ["codigo_barras", "nombre", "tipo", "det_por_unidad", "stock_objetivo_det"],
-    "inventario": ["id_vial", "codigo_barras", "lote", "caducidad", "det_restantes", "estado"],
-    "movimientos": ["fecha", "codigo_barras", "det_variacion", "motivo"],
-    "paneles": ["nombre_panel", "codigo_barras", "det_requeridas"]
+    "productos": [
+        "id_producto", "codigo_barras", "anticuerpo", "fluorocromo",
+        "tipo", "unidad", "clon", "catalogo", "laboratorio", "stock_objetivo"
+    ],
+    "inventario": [
+        "id_vial", "id_producto", "codigo_barras", "lote",
+        "caducidad", "cantidad_inicial", "cantidad_restante", "estado"
+    ],
+    "movimientos": [
+        "fecha", "id_producto", "cantidad_nominal",
+        "cantidad_real", "unidad", "motivo"
+    ],
+    "paneles": [
+        "panel", "tubo", "id_producto", "anticuerpo",
+        "fluorocromo", "cantidad_nominal"
+    ]
 }
 
 def normalizar_codigo(cod):
@@ -24,6 +44,56 @@ def normalizar_codigo(cod):
     if limpio.isdigit():
         limpio = limpio.lstrip("0") or "0"
     return limpio
+
+def parsear_gs1(codigo_raw):
+    """Extrae GTIN (01), caducidad (17) y lote (10) de códigos GS1-128 / DataMatrix."""
+    if not codigo_raw:
+        return {"gtin": "", "caducidad": None, "lote": "", "es_gs1": False}
+
+    s = str(codigo_raw).strip()
+    s = re.sub(r'^(\]C1|\]d2|\]Q3)', '', s)
+
+    if s.startswith("01") and len(s) >= 16 and s[2:16].isdigit():
+        gtin = s[2:16]
+        resto = s[16:]
+        caducidad = None
+        lote = ""
+
+        if resto.startswith("17") and len(resto) >= 8 and resto[2:8].isdigit():
+            yy = int("20" + resto[2:4])
+            mm = int(resto[4:6])
+            dd = int(resto[6:8])
+            if dd == 0:
+                dd = 28
+            try:
+                caducidad = date(yy, mm, dd)
+            except ValueError:
+                caducidad = None
+            resto = resto[8:]
+
+        if resto.startswith("10"):
+            lote_raw = resto[2:]
+            lote = lote_raw.split("\x1d")[0].strip()
+
+        return {"gtin": gtin, "caducidad": caducidad, "lote": lote, "es_gs1": True}
+
+    return {"gtin": normalizar_codigo(s), "caducidad": None, "lote": "", "es_gs1": False}
+
+def leer_codigo_desde_camara(clave_widget):
+    if not CAMARA_DISPONIBLE:
+        st.info("Cámara no disponible (revisa requirements.txt y packages.txt).")
+        return ""
+    img_file = st.camera_input("Enfoca el código de barras", key=clave_widget)
+    if img_file is not None:
+        img = Image.open(img_file)
+        resultados = decode_barcode(img)
+        if resultados:
+            codigo = resultados[0].data.decode("utf-8").strip()
+            st.success(f"Código detectado: {codigo}")
+            return codigo
+        else:
+            st.warning("No se detectó ningún código. Acerca la cámara o mejora la luz.")
+    return ""
 
 @st.cache_resource
 def conectar_sheets():
@@ -38,7 +108,6 @@ def conectar_sheets():
 
 sheet = conectar_sheets()
 
-# --- LECTURA ÚNICA EN LOTE (1 SOLA PETICIÓN PARA LAS 4 TABLAS) ---
 @st.cache_data(ttl=120, show_spinner=False)
 def cargar_todas_las_tablas():
     rangos = [f"{hoja}!A:Z" for hoja in ESQUEMA.keys()]
@@ -47,7 +116,7 @@ def cargar_todas_las_tablas():
     except gspread.exceptions.APIError as e:
         detalle = getattr(e.response, "text", str(e))
         if "429" in detalle or "Quota" in detalle:
-            st.warning("Límite temporal de Google Sheets alcanzado (60 lecturas/min). Espera 30 segundos y pulsa Reintentar.")
+            st.warning("Límite temporal de Google Sheets. Espera 30s y pulsa Reintentar.")
             if st.button("Reintentar ahora"):
                 st.cache_data.clear()
                 st.rerun()
@@ -75,225 +144,346 @@ def cargar_todas_las_tablas():
 def limpiar_cache():
     cargar_todas_las_tablas.clear()
 
-def agregar_fila(nombre_hoja, fila_lista):
-    ws = sheet.worksheet(nombre_hoja)
-    ws.append_row(fila_lista, value_input_option="RAW")
-    limpiar_cache()
+def buscar_producto_por_codigo(codigo_raw, df_prod):
+    if not codigo_raw or df_prod.empty:
+        return None
+    gs1 = parsear_gs1(codigo_raw)
+    cod_norm = normalizar_codigo(gs1["gtin"])
 
-def registrar_entrada(codigo, lote, caducidad, cantidad_unidades, tablas):
-    cod_norm = normalizar_codigo(codigo)
-    df_prod = tablas["productos"].copy()
-    
-    if df_prod.empty:
-        return False, "El catálogo está vacío."
-        
-    df_prod["cod_norm"] = df_prod["codigo_barras"].apply(normalizar_codigo)
-    coincidencias = df_prod[df_prod["cod_norm"] == cod_norm]
-    
-    if coincidencias.empty:
-        existentes = ", ".join(df_prod["codigo_barras"].tolist())
-        return False, f"Código '{cod_norm}' no encontrado. En catálogo: [{existentes}]"
-    
-    fila_prod = coincidencias.iloc[0]
-    cod_guardado = str(fila_prod["codigo_barras"]).strip()
-    det_por_u = int(float(fila_prod["det_por_unidad"]))
-    det_totales = det_por_u * cantidad_unidades
-    
+    # 1. Coincidencia exacta por codigo_barras (GTIN)
+    for _, row in df_prod.iterrows():
+        if normalizar_codigo(row.get("codigo_barras", "")) == cod_norm and cod_norm != "":
+            return row
+
+    # 2. Coincidencia por nº de catálogo contenido dentro del GTIN (ej. 332772 en 00382903327720)
+    if gs1["es_gs1"]:
+        for _, row in df_prod.iterrows():
+            cat_str = str(row.get("catalogo", ""))
+            for parte in re.split(r'[/\s]+', cat_str):
+                p_limpia = parte.strip()
+                if len(p_limpia) >= 5 and p_limpia.isalnum() and p_limpia in gs1["gtin"]:
+                    return row
+    return None
+
+def actualizar_codigo_barras_producto(id_producto, nuevo_gtin):
+    ws = sheet.worksheet("productos")
+    valores = ws.get_all_values()
+    if len(valores) <= 1:
+        return
+    cab = [c.strip().lower() for c in valores[0]]
+    idx_id = cab.index("id_producto")
+    idx_cb = cab.index("codigo_barras") + 1
+    for fila_num, fila in enumerate(valores[1:], start=2):
+        if len(fila) > idx_id and fila[idx_id].strip() == id_producto.strip():
+            ws.update_cell(fila_num, idx_cb, str(nuevo_gtin).strip())
+            limpiar_cache()
+            return
+
+def registrar_entrada(id_producto, gtin_fijo, lote, caducidad, cant_vial, num_viales, unidad, vincular=False):
+    if vincular and gtin_fijo:
+        actualizar_codigo_barras_producto(id_producto, gtin_fijo)
+
     ws_inv = sheet.worksheet("inventario")
     nuevas_filas = []
-    for _ in range(cantidad_unidades):
+    for _ in range(int(num_viales)):
         id_vial = str(uuid.uuid4())[:8]
-        nuevas_filas.append([id_vial, cod_guardado, str(lote), str(caducidad), det_por_u, "DISPONIBLE"])
+        nuevas_filas.append([
+            id_vial, id_producto, str(gtin_fijo).strip(),
+            str(lote).strip(), str(caducidad),
+            round(float(cant_vial), 2),
+            round(float(cant_vial), 2),
+            "DISPONIBLE"
+        ])
     ws_inv.append_rows(nuevas_filas, value_input_option="RAW")
-    
+
+    total_entrada = round(float(cant_vial) * int(num_viales), 2)
     ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ws_mov = sheet.worksheet("movimientos")
-    ws_mov.append_row([ahora, cod_guardado, det_totales, f"Entrada Lote {lote}"], value_input_option="RAW")
-    
-    limpiar_cache()
-    return True, f"Añadidas {cantidad_unidades} uds. de {fila_prod['nombre']} ({det_totales} det.)."
+    ws_mov.append_row([
+        ahora, id_producto, total_entrada, total_entrada,
+        unidad, f"Entrada Lote {lote} ({num_viales}x {cant_vial} {unidad})"
+    ], value_input_option="RAW")
 
-def descontar_determinaciones(codigo, det_a_restar, motivo="Consumo"):
-    cod_norm = normalizar_codigo(codigo)
+    limpiar_cache()
+    return True, f"Añadido {id_producto}: {num_viales} vial(es) de {cant_vial} {unidad}."
+
+def descontar_stock(id_producto, cantidad_nominal, tipo_prod, unidad, motivo="Consumo", aplicar_merma=True):
+    factor = FACTOR_MERMA_ANTICUERPOS if (tipo_prod == "ANTICUERPO" and aplicar_merma) else 1.0
+    cantidad_real = round(float(cantidad_nominal) * factor, 2)
+
     ws_inv = sheet.worksheet("inventario")
     valores = ws_inv.get_all_values()
     if len(valores) <= 1:
-        return False, "No hay inventario registrado."
-        
-    cabeceras = [str(c).strip().lower() for c in valores[0]]
-    idx_cod = cabeceras.index("codigo_barras")
-    idx_cad = cabeceras.index("caducidad")
-    idx_det = cabeceras.index("det_restantes")
-    idx_est = cabeceras.index("estado")
-    
+        return False, "No hay stock registrado en inventario."
+
+    cab = [c.strip().lower() for c in valores[0]]
+    idx_id = cab.index("id_producto")
+    idx_cad = cab.index("caducidad")
+    idx_rest = cab.index("cantidad_restante")
+    idx_est = cab.index("estado")
+
     candidatos = []
     for fila_num, fila in enumerate(valores[1:], start=2):
         if len(fila) <= idx_est:
             continue
-        if normalizar_codigo(fila[idx_cod]) == cod_norm and fila[idx_est] != "AGOTADO" and int(float(fila[idx_det] or 0)) > 0:
-            candidatos.append((fila_num, fila))
-            
+        disp = float(str(fila[idx_rest] or 0).replace(",", "."))
+        if fila[idx_id].strip() == id_producto.strip() and fila[idx_est] != "AGOTADO" and disp > 0:
+            candidatos.append((fila_num, fila, disp))
+
     candidatos.sort(key=lambda x: (0 if x[1][idx_est] == "EN_USO" else 1, str(x[1][idx_cad])))
-    
-    restante = det_a_restar
-    cod_real = cod_norm
-    for fila_num, vial in candidatos:
+
+    restante = cantidad_real
+    actualizaciones = []
+    for fila_num, vial, disp in candidatos:
         if restante <= 0:
             break
-        cod_real = vial[idx_cod]
-        disp = int(float(vial[idx_det]))
         if disp <= restante:
-            restante -= disp
-            ws_inv.update(f"E{fila_num}:F{fila_num}", [[0, "AGOTADO"]], value_input_option="RAW")
+            restante = round(restante - disp, 2)
+            actualizaciones.append({
+                "range": f"G{fila_num}:H{fila_num}",
+                "values": [[0, "AGOTADO"]]
+            })
         else:
-            nuevo_saldo = disp - restante
-            ws_inv.update(f"E{fila_num}:F{fila_num}", [[nuevo_saldo, "EN_USO"]], value_input_option="RAW")
+            nuevo_saldo = round(disp - restante, 2)
+            actualizaciones.append({
+                "range": f"G{fila_num}:H{fila_num}",
+                "values": [[nuevo_saldo, "EN_USO"]]
+            })
             restante = 0
-            
-    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ws_mov = sheet.worksheet("movimientos")
-    ws_mov.append_row([ahora, cod_real, -det_a_restar, motivo], value_input_option="RAW")
-    
-    limpiar_cache()
-    return True, "Descuento registrado."
 
-# --- CARGA ÚNICA DE DATOS ---
+    if actualizaciones:
+        ws_inv.batch_update(actualizaciones, value_input_option="RAW")
+
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sufijo = " [+15% merma]" if factor > 1.0 else ""
+    ws_mov = sheet.worksheet("movimientos")
+    ws_mov.append_row([
+        ahora, id_producto, -round(float(cantidad_nominal), 2),
+        -cantidad_real, unidad, f"{motivo}{sufijo}"
+    ], value_input_option="RAW")
+
+    limpiar_cache()
+    aviso = f" (Faltaron {restante} {unidad})" if restante > 0 else ""
+    return True, f"Descontados {cantidad_real} {unidad} de {id_producto}{aviso}."
+
+# --- CARGA INICIAL ---
 tablas = cargar_todas_las_tablas()
+df_prod = tablas["productos"].copy()
+df_paneles = tablas["paneles"].copy()
 
 st.title("Gestión de Inventario - Citometría de Flujo")
+st.caption("Volumen (µL) + 15% merma en anticuerpos | Lectura automática GS1-128")
 
 tab_op, tab_paneles, tab_prev, tab_cat = st.tabs([
-    "Escáner (Entradas / Salidas)",
-    "Ejecutar Panel",
+    "Entradas / Salidas",
+    "Ejecutar Panel / Tubos",
     "Alertas (<30%) y Previsión",
-    "Catálogo y Paneles"
+    "Catálogo"
 ])
 
+lista_ids = sorted(df_prod["id_producto"].tolist()) if not df_prod.empty else []
+
+# ==================== PESTAÑA 1: ENTRADAS Y SALIDAS ====================
 with tab_op:
-    col1, col2 = st.columns(2)
-    with col1:
-        st.subheader("Salida Rápida por Escáner")
-        scan_out = st.text_input("Escanea el código de barras (Salida):", key="scan_out")
-        det_manual = st.number_input("Determinaciones / Unidades a descontar", min_value=1, value=1)
-        if st.button("Registrar Salida") and scan_out:
-            with st.spinner("Actualizando inventario..."):
-                ok, msg = descontar_determinaciones(scan_out, det_manual, "Escaneo directo")
-            if ok:
-                st.success(f"Descontadas {det_manual} det. del código {scan_out}")
-            else:
-                st.error(msg)
-            
-    with col2:
+    col_in, col_out = st.columns(2)
+
+    with col_in:
         st.subheader("Entrada de Material")
-        scan_in = st.text_input("Escanea el código de barras (Entrada):", key="scan_in")
-        lote_in = st.text_input("Número de Lote")
-        cad_in = st.date_input("Fecha de Caducidad")
-        unidades_in = st.number_input("Cajas / Viales recibidos", min_value=1, value=1)
-        if st.button("Registrar Entrada") and scan_in:
-            with st.spinner("Registrando entrada..."):
-                ok, msg = registrar_entrada(scan_in, lote_in, cad_in, unidades_in, tablas)
-            if ok:
-                st.success(msg)
-            else:
-                st.error(msg)
+        usar_cam_in = st.checkbox("Usar cámara del móvil (Entrada)", key="chk_cam_in")
+        cod_cam_in = leer_codigo_desde_camara("cam_in") if usar_cam_in else ""
 
+        scan_in = st.text_input("Código de barras (USB o cámara):", value=cod_cam_in, key="scan_in")
+        gs1_in = parsear_gs1(scan_in)
+        prod_det_in = buscar_producto_por_codigo(scan_in, df_prod) if scan_in else None
+
+        if gs1_in["es_gs1"]:
+            cad_txt = str(gs1_in["caducidad"]) if gs1_in["caducidad"] else "No detectada"
+            st.success(f"GS1 leído -> GTIN: {gs1_in['gtin']} | Cad: {cad_txt} | Lote: {gs1_in['lote']}")
+
+        idx_def_in = 0
+        if prod_det_in is not None and prod_det_in["id_producto"] in lista_ids:
+            idx_def_in = lista_ids.index(prod_det_in["id_producto"])
+            st.info(f"Producto identificado: {prod_det_in['id_producto']}")
+
+        prod_sel_in = st.selectbox("Producto (Anticuerpo | Fluorocromo):", lista_ids, index=idx_def_in, key="sel_in")
+        vincular_cb = st.checkbox("Guardar GTIN en el catálogo de este producto", value=bool(scan_in))
+
+        if prod_sel_in:
+            info_p = df_prod[df_prod["id_producto"] == prod_sel_in].iloc[0]
+            unidad_in = info_p.get("unidad", "uL")
+            val_def = 500.0 if unidad_in == "uL" else 1.0
+            paso = 50.0 if unidad_in == "uL" else 1.0
+
+            cant_vial = st.number_input(f"Volumen/Cantidad por vial ({unidad_in}):", min_value=0.5, value=val_def, step=paso)
+            num_viales = st.number_input("Número de viales / cajas:", min_value=1, value=1, step=1)
+            lote_in = st.text_input("Número de Lote:", value=gs1_in["lote"], key=f"lote_{scan_in}")
+            cad_def = gs1_in["caducidad"] if gs1_in["caducidad"] else date.today() + timedelta(days=365)
+            cad_in = st.date_input("Fecha de Caducidad:", value=cad_def, key=f"cad_{scan_in}")
+
+            if st.button("Registrar Entrada", type="primary"):
+                with st.spinner("Guardando en Google Sheets..."):
+                    ok, msg = registrar_entrada(
+                        prod_sel_in, gs1_in["gtin"], lote_in, cad_in,
+                        cant_vial, num_viales, unidad_in, vincular_cb
+                    )
+                st.success(msg) if ok else st.error(msg)
+
+    with col_out:
+        st.subheader("Salida Individual / Ajuste")
+        usar_cam_out = st.checkbox("Usar cámara del móvil (Salida)", key="chk_cam_out")
+        cod_cam_out = leer_codigo_desde_camara("cam_out") if usar_cam_out else ""
+
+        scan_out = st.text_input("Código de barras (USB o cámara):", value=cod_cam_out, key="scan_out")
+        prod_det_out = buscar_producto_por_codigo(scan_out, df_prod) if scan_out else None
+
+        idx_def_out = 0
+        if prod_det_out is not None and prod_det_out["id_producto"] in lista_ids:
+            idx_def_out = lista_ids.index(prod_det_out["id_producto"])
+            st.info(f"Detectado: {prod_det_out['id_producto']}")
+
+        prod_sel_out = st.selectbox("Producto a descontar:", lista_ids, index=idx_def_out, key="sel_out")
+
+        if prod_sel_out:
+            info_o = df_prod[df_prod["id_producto"] == prod_sel_out].iloc[0]
+            tipo_o = info_o.get("tipo", "ANTICUERPO")
+            unidad_o = info_o.get("unidad", "uL")
+            val_out = 5.0 if unidad_o == "uL" else 1.0
+            cant_out = st.number_input(f"Cantidad nominal ({unidad_o}):", min_value=0.5, value=val_out, step=1.0)
+            aplicar_m = st.checkbox("Aplicar +15% de merma", value=(tipo_o == "ANTICUERPO"))
+            motivo_out = st.text_input("Motivo:", value="Consumo directo")
+
+            if st.button("Registrar Salida"):
+                with st.spinner("Actualizando inventario..."):
+                    ok, msg = descontar_stock(prod_sel_out, cant_out, tipo_o, unidad_o, motivo_out, aplicar_m)
+                st.success(msg) if ok else st.error(msg)
+
+# ==================== PESTAÑA 2: EJECUTAR PANEL / TUBOS ====================
 with tab_paneles:
-    st.subheader("Descuento por Panel de Citometría")
-    df_paneles = tablas["paneles"]
+    st.subheader("Descuento por Panel (+15% merma automática)")
     if not df_paneles.empty:
-        lista_paneles = df_paneles["nombre_panel"].unique().tolist()
-        panel_sel = st.selectbox("Selecciona Panel", lista_paneles)
-        num_muestras = st.number_input("Número de muestras / pacientes", min_value=1, value=1)
-        
-        componentes = df_paneles[df_paneles["nombre_panel"] == panel_sel]
-        st.caption("Reactivos incluidos en este panel:")
-        st.dataframe(componentes[["codigo_barras", "det_requeridas"]], hide_index=True)
-        
-        if st.button("Descontar Reactivos del Panel"):
-            with st.spinner("Descontando viales del panel..."):
-                for _, row in componentes.iterrows():
-                    total_det = int(float(row["det_requeridas"])) * num_muestras
-                    descontar_determinaciones(str(row["codigo_barras"]), total_det, f"Panel {panel_sel} (x{num_muestras})")
-            st.success(f"Stock actualizado para {num_muestras} muestras del panel {panel_sel}.")
-    else:
-        st.info("No hay paneles configurados. Añádelos en Catálogo y Paneles.")
+        lista_paneles = sorted(df_paneles["panel"].unique().tolist())
+        panel_sel = st.selectbox("Selecciona Panel:", lista_paneles)
 
+        df_p_sel = df_paneles[df_paneles["panel"] == panel_sel].copy()
+        tubos_disp = df_p_sel["tubo"].unique().tolist()
+        tubos_sel = st.multiselect("Tubos procesados:", tubos_disp, default=tubos_disp)
+        num_muestras = st.number_input("Número de muestras:", min_value=1, value=1, step=1)
+
+        if tubos_sel:
+            comp = df_p_sel[df_p_sel["tubo"].isin(tubos_sel)].copy()
+            comp["cantidad_nominal"] = pd.to_numeric(comp["cantidad_nominal"].astype(str).str.replace(",", "."), errors="coerce").fillna(0.0)
+            comp["total_nominal_uL"] = (comp["cantidad_nominal"] * num_muestras).round(2)
+            comp["total_con_merma_uL"] = (comp["total_nominal_uL"] * FACTOR_MERMA_ANTICUERPOS).round(2)
+
+            cols_t = ["tubo", "anticuerpo", "fluorocromo", "cantidad_nominal", "total_nominal_uL", "total_con_merma_uL"]
+            st.dataframe(comp[cols_t], hide_index=True, use_container_width=True)
+
+            if st.button("Descontar Reactivos Seleccionados", type="primary"):
+                agrupado = comp.groupby("id_producto")["total_nominal_uL"].sum().reset_index()
+                agrupado = agrupado[agrupado["total_nominal_uL"] > 0]
+                with st.spinner(f"Descontando {len(agrupado)} anticuerpos..."):
+                    errores = []
+                    for _, r in agrupado.iterrows():
+                        ok, msg = descontar_stock(
+                            r["id_producto"], r["total_nominal_uL"],
+                            "ANTICUERPO", "uL",
+                            f"Panel {panel_sel} ({len(tubos_sel)} tubos x{num_muestras})",
+                            aplicar_merma=True
+                        )
+                        if not ok:
+                            errores.append(f"{r['id_producto']}: {msg}")
+                if errores:
+                    st.warning("Completado con avisos: " + " | ".join(errores))
+                else:
+                    st.success(f"Descuento completado para {panel_sel}.")
+    else:
+        st.info("No hay paneles cargados en Google Sheets.")
+
+# ==================== PESTAÑA 3: ALERTAS Y PREVISIÓN ====================
 with tab_prev:
-    st.subheader("Estado de Stock y Previsión Histórica (30 días)")
-    if st.button("Actualizar Datos desde Google Sheets"):
+    st.subheader("Alertas (<30%) y Previsión (30 días)")
+    if st.button("Actualizar Datos"):
         limpiar_cache()
         st.rerun()
-        
-    df_prod = tablas["productos"].copy()
+
     df_inv = tablas["inventario"].copy()
     df_mov = tablas["movimientos"].copy()
-    
+
     if not df_prod.empty:
-        df_prod["cod_norm"] = df_prod["codigo_barras"].apply(normalizar_codigo)
-        df_prod["stock_objetivo_det"] = pd.to_numeric(df_prod["stock_objetivo_det"], errors="coerce").fillna(1)
-        
+        df_prod["stock_objetivo"] = pd.to_numeric(df_prod["stock_objetivo"].astype(str).str.replace(",", "."), errors="coerce").fillna(500.0)
+
         if not df_inv.empty:
-            df_inv["cod_norm"] = df_inv["codigo_barras"].apply(normalizar_codigo)
-            df_inv["det_restantes"] = pd.to_numeric(df_inv["det_restantes"], errors="coerce").fillna(0)
+            df_inv["cantidad_restante"] = pd.to_numeric(df_inv["cantidad_restante"].astype(str).str.replace(",", "."), errors="coerce").fillna(0.0)
             activos = df_inv[df_inv["estado"] != "AGOTADO"]
-            stock_sum = activos.groupby("cod_norm")["det_restantes"].sum().reset_index()
+            stock_sum = activos.groupby("id_producto")["cantidad_restante"].sum().reset_index()
         else:
-            stock_sum = pd.DataFrame(columns=["cod_norm", "det_restantes"])
-            
-        resumen = pd.merge(df_prod, stock_sum, on="cod_norm", how="left")
-        resumen["det_restantes"] = resumen["det_restantes"].fillna(0).astype(int)
-        resumen["porcentaje_stock"] = (resumen["det_restantes"] * 100.0 / resumen["stock_objetivo_det"]).round(1)
-        
+            stock_sum = pd.DataFrame(columns=["id_producto", "cantidad_restante"])
+
+        resumen = pd.merge(df_prod, stock_sum, on="id_producto", how="left")
+        resumen["cantidad_restante"] = resumen["cantidad_restante"].fillna(0.0).round(1)
+        resumen["porcentaje_stock"] = (resumen["cantidad_restante"] * 100.0 / resumen["stock_objetivo"]).round(1)
+
         hace_30 = datetime.now() - timedelta(days=30)
         if not df_mov.empty:
-            df_mov["cod_norm"] = df_mov["codigo_barras"].apply(normalizar_codigo)
-            df_mov["det_variacion"] = pd.to_numeric(df_mov["det_variacion"], errors="coerce").fillna(0)
+            df_mov["cantidad_real"] = pd.to_numeric(df_mov["cantidad_real"].astype(str).str.replace(",", "."), errors="coerce").fillna(0.0)
             df_mov["fecha_dt"] = pd.to_datetime(df_mov["fecha"], errors="coerce")
-            salidas_30d = df_mov[(df_mov["det_variacion"] < 0) & (df_mov["fecha_dt"] >= hace_30)]
-            consumo_sum = salidas_30d.groupby("cod_norm")["det_variacion"].sum().abs().reset_index()
-            consumo_sum.rename(columns={"det_variacion": "consumo_30d"}, inplace=True)
-            resumen = pd.merge(resumen, consumo_sum, on="cod_norm", how="left")
-            resumen["consumo_30d"] = resumen["consumo_30d"].fillna(0).astype(int)
+            salidas_30 = df_mov[(df_mov["cantidad_real"] < 0) & (df_mov["fecha_dt"] >= hace_30)]
+            cons_sum = salidas_30.groupby("id_producto")["cantidad_real"].sum().abs().reset_index()
+            cons_sum.rename(columns={"cantidad_real": "consumo_30d"}, inplace=True)
+            resumen = pd.merge(resumen, cons_sum, on="id_producto", how="left")
+            resumen["consumo_30d"] = resumen["consumo_30d"].fillna(0.0).round(1)
         else:
-            resumen["consumo_30d"] = 0
-            
-        resumen["consumo_diario_est"] = (resumen["consumo_30d"] / 22.0).round(2)
-        resumen["dias_autonomia"] = resumen.apply(
-            lambda r: round(r["det_restantes"] / r["consumo_diario_est"], 1) if r["consumo_diario_est"] > 0 else 999.0, axis=1
-        )
-        
-        alertas = resumen[resumen["porcentaje_stock"] < 30.0]
-        if not alertas.empty:
-            st.error(f"ALERTA DE REPOSICIÓN: {len(alertas)} reactivos bajo el 30% de stock.")
-            cols_alerta = ["nombre", "tipo", "det_restantes", "stock_objetivo_det", "porcentaje_stock", "dias_autonomia"]
-            st.dataframe(alertas[cols_alerta], hide_index=True)
-        else:
-            st.success("Todos los reactivos superan el 30% de stock mínimo.")
-            
-        st.markdown("### Inventario Completo")
-        cols_mostrar = [c for c in resumen.columns if c != "cod_norm"]
-        st.dataframe(resumen[cols_mostrar], hide_index=True)
+            resumen["consumo_30d"] = 0.0
 
+        resumen["consumo_diario"] = (resumen["consumo_30d"] / 22.0).round(2)
+        resumen["dias_autonomia"] = resumen.apply(
+            lambda r: round(r["cantidad_restante"] / r["consumo_diario"], 1) if r["consumo_diario"] > 0 else 999.0,
+            axis=1
+        )
+
+        solo_con_mov = st.checkbox("Mostrar en alertas solo productos con movimiento previo", value=False)
+        if solo_con_mov and not df_mov.empty:
+            ids_activos = set(df_mov["id_producto"].tolist())
+            resumen_alertas = resumen[resumen["id_producto"].isin(ids_activos)]
+        else:
+            resumen_alertas = resumen
+
+        alertas = resumen_alertas[resumen_alertas["porcentaje_stock"] < 30.0]
+        if not alertas.empty:
+            st.error(f"ALERTA: {len(alertas)} reactivos bajo el 30% de stock.")
+            cols_a = ["anticuerpo", "fluorocromo", "tipo", "cantidad_restante", "stock_objetivo", "unidad", "porcentaje_stock", "dias_autonomia"]
+            st.dataframe(alertas[cols_a], hide_index=True, use_container_width=True)
+        else:
+            st.success("Todos los reactivos filtrados superan el 30% de stock.")
+
+        st.markdown("### Inventario Completo")
+        cols_m = ["anticuerpo", "fluorocromo", "tipo", "laboratorio", "catalogo", "cantidad_restante", "stock_objetivo", "unidad", "porcentaje_stock", "consumo_30d", "dias_autonomia"]
+        st.dataframe(resumen[cols_m], hide_index=True, use_container_width=True)
+
+# ==================== PESTAÑA 4: CATÁLOGO ====================
 with tab_cat:
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("1. Registrar Nuevo Producto")
-        with st.form("form_prod"):
-            cod = st.text_input("Código de Barras")
-            nom = st.text_input("Nombre (ej. CD45 FITC, Tubo Seco 5mL)")
-            tipo = st.selectbox("Tipo", ["ANTICUERPO", "TUBO_SECO", "REACTIVO"])
-            det_u = st.number_input("Determinaciones por vial/unidad", min_value=1, value=100)
-            obj = st.number_input("Stock objetivo (determinaciones)", min_value=1, value=200)
-            if st.form_submit_button("Guardar Producto") and cod and nom:
-                agregar_fila("productos", [str(cod).strip(), nom, tipo, det_u, obj])
-                st.success(f"Producto '{nom}' añadido.")
-                
-    with c2:
-        st.subheader("2. Configurar Panel de Citometría")
-        with st.form("form_panel"):
-            nom_p = st.text_input("Nombre del Panel (ej. Leucemia Aguda B)")
-            cod_p = st.text_input("Código de Barras del Anticuerpo")
-            det_p = st.number_input("Determinaciones que consume por tubo", min_value=1, value=1)
-            if st.form_submit_button("Añadir Anticuerpo al Panel") and nom_p and cod_p:
-                agregar_fila("paneles", [nom_p.strip(), str(cod_p).strip(), det_p])
-                st.success(f"Añadido a '{nom_p}'.")
+    st.subheader("Añadir Nuevo Producto")
+    with st.form("form_nuevo_prod"):
+        c1, c2 = st.columns(2)
+        with c1:
+            tipo_n = st.selectbox("Tipo:", ["ANTICUERPO", "TUBO_SECO", "REACTIVO"])
+            ant_n = st.text_input("Anticuerpo o Nombre:")
+            flu_n = st.text_input("Fluorocromo (pon '-' si no aplica):", value="-")
+            cb_n = st.text_input("Código de barras / GTIN (opcional):")
+        with c2:
+            uni_n = st.selectbox("Unidad:", ["uL", "ud", "mL"])
+            clon_n = st.text_input("Clon (opcional):")
+            cat_n = st.text_input("Nº Catálogo (opcional):")
+            lab_n = st.text_input("Laboratorio (opcional):")
+            obj_n = st.number_input("Stock objetivo:", min_value=1.0, value=500.0)
+
+        if st.form_submit_button("Guardar en Catálogo") and ant_n:
+            gs1_n = parsear_gs1(cb_n)
+            id_p = f"{ant_n.strip()} | {flu_n.strip()}" if tipo_n == "ANTICUERPO" else ant_n.strip()
+            ws_p = sheet.worksheet("productos")
+            ws_p.append_row([
+                id_p, gs1_n["gtin"], ant_n.strip(), flu_n.strip(),
+                tipo_n, uni_n, clon_n.strip(), cat_n.strip(), lab_n.strip(), obj_n
+            ], value_input_option="RAW")
+            limpiar_cache()
+            st.success(f"Producto '{id_p}' añadido al catálogo.")
